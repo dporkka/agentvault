@@ -62,6 +62,12 @@
   },
   "overrides": {
     "uuid": "^11.1.1",
-    "shell-quote": "1.11.0"
+    "shell-quote": "1.11.0",
+    "@expo/plist": {
+      "@xmldom/xmldom": "0.8.15"
+    },
+    "plist": {
+      "@xmldom/xmldom": "0.9.12"
+    }
   }
 }
