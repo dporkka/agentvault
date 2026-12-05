@@ -12,6 +12,26 @@ The CLI starts a local HTTP API with `agentvault serve`:
 
 The server is intended to run on the same machine as the clients. Do not expose port `47321` to untrusted networks.
 
+## Private machine-to-machine HTTP mode
+
+Run `agentvault serve --private` with a unique high-entropy
+`AGENTVAULT_SERVER_TOKEN` injected by the operator's secret manager (at least
+32 characters). The token is not printed or included in QR codes or URLs.
+All application requests, including GET, HEAD and health checks, require
+authentication. CORS preflight OPTIONS responses contain no vault data.
+
+Private mode accepts only literal loopback listener addresses (127.0.0.1 or
+::1); it refuses `--open`. It is intended for a trusted machine client
+or an independently authenticated local gateway. Existing UI clients do not
+yet attach tokens to every read, so continue using the default local mode
+for those clients until their contracts are updated.
+
+This mode protects one vault with one credential. It does **not** provide
+intra-vault project authorization, tenant routing, token rotation, network
+TLS or MCP authorization. Use separate vault directories, OS permissions,
+processes and distinct credentials per tenant. Never expose the raw server
+to untrusted networks or enable HTTP MCP as a bypass.
+
 ## Auth token
 
 - The token is generated randomly when `agentvault serve` starts.

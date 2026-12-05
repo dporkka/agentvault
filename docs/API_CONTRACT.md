@@ -59,7 +59,7 @@ A missing or incorrect token on a write endpoint returns `401` with
   loopback only).
 - **Content type:** all responses are `application/json`. Request bodies for
   `POST` endpoints must be JSON.
-- **Auth:** `GET` endpoints are open. Every non-`GET` (write) endpoint requires
+- **Auth (default local mode):** `GET` endpoints are open. Every non-`GET` (write) endpoint requires
   the auth token, sent as either:
   - `X-AgentVault-Token: <token>`, or
   - `Authorization: Bearer <token>`.
@@ -67,6 +67,12 @@ A missing or incorrect token on a write endpoint returns `401` with
   The token is generated per server start and printed at startup; clients store
   it locally. A missing/incorrect token on a write endpoint returns `401` with
   `{"error":"unauthorized","detail":"Valid X-AgentVault-Token header required"}`.
+- **Private machine mode:** With `agentvault serve --private`, every
+  application endpoint requires the injected `AGENTVAULT_SERVER_TOKEN`.
+  This includes all GET and HEAD requests, even health and auth verification.
+  The endpoint table below describes the default local mode. Private mode
+  accepts only literal loopback listeners and does not support browser
+  onboarding. See [SECURITY.md](SECURITY.md) for limitations.
 - **CORS:** the server reflects the request `Origin` when it is `file://`,
   `chrome-extension://`, `moz-extension://`, or an `http(s)` origin whose host is
   exactly `localhost`, `127.0.0.1`, or `::1` (any port). Spoofed hosts such as
