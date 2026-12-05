@@ -628,10 +628,23 @@ func (s *Server) handleCapture(w http.ResponseWriter, r *http.Request) {
 		Tags       []string `json:"tags"`
 		ExternalID string   `json:"external_id"`
 	}
-	if err := readJSON(r, &req); err != nil {
+	var digest string
+	var decodeErr error
+	mode := integrityMode(r)
+	if mode == "" {
+		decodeErr = readJSON(r, &req)
+	} else if mode == "sha256-v1" && s.requireReadAuth {
+		digest, decodeErr = readIntegrityPayload(w, r, &req)
+	} else {
+		decodeErr = errors.New("unsupported capture receipt mode")
+	}
+	if decodeErr == nil && digest != "" && (req.ExternalID == "" || req.Type != "dev-plane.task.created" || req.Title == "") {
+		decodeErr = errors.New("integrity capture requires a typed keyed task receipt")
+	}
+	if decodeErr != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
 			"error":  "invalid request",
-			"detail": err.Error(),
+			"detail": decodeErr.Error(),
 		})
 		return
 	}
@@ -648,7 +661,7 @@ func (s *Server) handleCapture(w http.ResponseWriter, r *http.Request) {
 		if s.beforeCapturePublish != nil {
 			s.beforeCapturePublish()
 		}
-		s.handleKeyedCapture(w, req.Title, req.URL, req.Text, req.Project, req.Tags, req.ExternalID)
+		s.handleKeyedCapture(w, req.Title, req.URL, req.Text, req.Project, req.Tags, req.ExternalID, digest)
 		return
 	}
 
