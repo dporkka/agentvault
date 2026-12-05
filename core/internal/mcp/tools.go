@@ -13,10 +13,14 @@ import (
 	"time"
 
 	"github.com/agentvault/core/internal/ai"
-	"github.com/agentvault/core/internal/graph"
+	"github.com/agentvault/core/internal/atomicfile"
+	"github.com/agentvault/core/internal/capturekey"
+	"github.com/agentvault/core/internal/capturelock"
 	"github.com/agentvault/core/internal/config"
+	"github.com/agentvault/core/internal/graph"
 	"github.com/agentvault/core/internal/indexer"
 	"github.com/agentvault/core/internal/markdown"
+	"github.com/agentvault/core/internal/notepublish"
 	"github.com/agentvault/core/internal/rag"
 	"github.com/agentvault/core/internal/search"
 	"github.com/agentvault/core/internal/templates"
@@ -291,37 +295,29 @@ func (s *Server) createNote(noteType, title, project string, tags []string) (str
 		return "", fmt.Errorf("unknown note type: %q", noteType)
 	}
 
-	id := templates.GenerateID(noteType)
 	folder := templates.FolderPathForType(noteType, project, s.vaultPath)
-
 	if err := os.MkdirAll(folder, 0755); err != nil {
 		return "", fmt.Errorf("create folder: %w", err)
 	}
-
 	safeTitle := sanitizeFilename(title)
-	idParts := strings.Split(id, "_")
-	var shortID string
-	if len(idParts) > 0 {
-		shortID = idParts[len(idParts)-1]
-	}
-	filename := fmt.Sprintf("%s_%s.md", safeTitle, shortID)
-	outPath := filepath.Join(folder, filename)
-
-	data := templates.TemplateData{
-		ID:      id,
-		Title:   title,
-		Project: project,
-		Tags:    tags,
-		Created: currentTimestamp(),
-	}
-
-	content, err := templates.Render(noteType, data)
+	created := currentTimestamp()
+	id, outPath, err := notepublish.Create(
+		folder,
+		func() string { return templates.GenerateID(noteType) },
+		func(id string) string {
+			suffix := id[strings.LastIndexByte(id, '_')+1:]
+			return fmt.Sprintf("%s_%s.md", safeTitle, suffix)
+		},
+		func(id string) ([]byte, error) {
+			rendered, err := templates.Render(noteType, templates.TemplateData{
+				ID: id, Title: title, Project: project,
+				Tags: tags, Created: created,
+			})
+			return []byte(rendered), err
+		},
+	)
 	if err != nil {
-		return "", fmt.Errorf("render template: %w", err)
-	}
-
-	if err := os.WriteFile(outPath, []byte(content), 0644); err != nil {
-		return "", fmt.Errorf("write file: %w", err)
+		return "", fmt.Errorf("create note without overwriting existing files: %w", err)
 	}
 
 	// Log the agent write
@@ -334,7 +330,7 @@ func (s *Server) createNote(noteType, title, project string, tags []string) (str
 		_, _ = s.indexer.Index(indexer.IndexOptions{Path: relPath})
 	}()
 
-	return fmt.Sprintf("Created note: `%s`\n- **Path:** %s\n- **ID:** %s\n- **Type:** %s", relPath, relPath, id, noteType), nil
+	return fmt.Sprintf("Created note: `%s`\n- **Path:** %s\n- **ID:** %s\n- **Type:** %s", filepath.ToSlash(relPath), filepath.ToSlash(relPath), id, noteType), nil
 }
 
 // --- Tool: agentvault.create_decision ---
@@ -411,77 +407,74 @@ func (s *Server) handleCapture(args map[string]interface{}) (string, error) {
 		return "", fmt.Errorf("title is required")
 	}
 
-	// Idempotency: if an external_id is provided, check for an existing
-	// capture with the same external_id to avoid duplicates on retry.
+	// Share the process-local idempotency guard with the HTTP capture path.
+	// The scan and complete-file write must be one critical section.
 	if externalID != "" {
-		inboxDir := filepath.Join(s.vaultPath, "00-inbox")
-		entries, readErr := os.ReadDir(inboxDir)
-		if readErr == nil {
-			for _, entry := range entries {
-				if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
-					continue
-				}
-				fullPath := filepath.Join(inboxDir, entry.Name())
-				doc, parseErr := markdown.ParseFile(fullPath)
-				if parseErr != nil {
-					continue
-				}
-				if extID, ok := doc.Frontmatter.Extra["external_id"]; ok {
-					if extStr, isStr := extID.(string); isStr && extStr == externalID {
-						relPath, _ := filepath.Rel(s.vaultPath, fullPath)
-						return fmt.Sprintf("(idempotent) Captured to inbox: `%s`", relPath), nil
-					}
-				}
-			}
-		}
+		unlock := capturelock.Lock(s.vaultPath, externalID)
+		defer unlock()
 	}
 
-	// Build capture content
-	id := templates.GenerateID("capture")
+	// Build a complete capture for each proposed ID. Publication must never
+	// overwrite an existing note if a generated three-digit suffix collides.
 	now := currentTimestamp()
 	folder := filepath.Join(s.vaultPath, "00-inbox")
 	if err := os.MkdirAll(folder, 0755); err != nil {
 		return "", fmt.Errorf("create inbox folder: %w", err)
 	}
-
 	safeTitle := sanitizeFilename(title)
-	idParts := strings.Split(id, "_")
-	var shortID string
-	if len(idParts) > 0 {
-		shortID = idParts[len(idParts)-1]
-	}
-	filename := fmt.Sprintf("%s_%s.md", safeTitle, shortID)
-	outPath := filepath.Join(folder, filename)
 
-	var sb strings.Builder
-	sb.WriteString("---\n")
-	sb.WriteString(fmt.Sprintf("id: %s\n", id))
-	sb.WriteString("type: capture\n")
-	sb.WriteString(fmt.Sprintf("title: %s\n", title))
-	if project != "" {
-		sb.WriteString(fmt.Sprintf("project: %s\n", project))
+	render := func(id string) []byte {
+		var sb strings.Builder
+		sb.WriteString("---\n")
+		sb.WriteString(fmt.Sprintf("id: %s\n", id))
+		sb.WriteString("type: capture\n")
+		sb.WriteString(fmt.Sprintf("title: %q\n", title))
+		if project != "" {
+			sb.WriteString(fmt.Sprintf("project: %q\n", project))
+		}
+		if len(tags) > 0 {
+			quoted := make([]string, len(tags))
+			for i, tag := range tags {
+				quoted[i] = fmt.Sprintf("%q", tag)
+			}
+			sb.WriteString(fmt.Sprintf("tags: [%s]\n", strings.Join(quoted, ", ")))
+		}
+		if sourceURL != "" {
+			sb.WriteString(fmt.Sprintf("source_url: %q\n", sourceURL))
+		}
+		sb.WriteString(fmt.Sprintf("created: %s\n", now))
+		if externalID != "" {
+			sb.WriteString(fmt.Sprintf("external_id: %q\n", externalID))
+		}
+		sb.WriteString("---\n\n")
+		if text != "" {
+			sb.WriteString(text)
+			sb.WriteString("\n")
+		}
+		if sourceURL != "" && text == "" {
+			sb.WriteString(fmt.Sprintf("Source: <%s>\n", sourceURL))
+		}
+		return []byte(sb.String())
 	}
-	if len(tags) > 0 {
-		sb.WriteString(fmt.Sprintf("tags: [%s]\n", strings.Join(tags, ", ")))
-	}
-	if sourceURL != "" {
-		sb.WriteString(fmt.Sprintf("source_url: %s\n", sourceURL))
-	}
-	sb.WriteString(fmt.Sprintf("created: %s\n", now))
+
+	var id, outPath string
+	var err error
 	if externalID != "" {
-		sb.WriteString(fmt.Sprintf("external_id: %s\n", externalID))
-	}
-	sb.WriteString("---\n\n")
-	if text != "" {
-		sb.WriteString(text)
-		sb.WriteString("\n")
-	}
-	if sourceURL != "" && text == "" {
-		sb.WriteString(fmt.Sprintf("Source: <%s>\n", sourceURL))
-	}
-
-	if err := os.WriteFile(outPath, []byte(sb.String()), 0644); err != nil {
-		return "", fmt.Errorf("write capture: %w", err)
+		id = "capture_" + strings.TrimSuffix(filepath.Base(capturekey.CanonicalPath(externalID)), ".md")
+		result, publishErr := capturekey.Publish(s.vaultPath, externalID, render(id))
+		if publishErr != nil {
+			return "", fmt.Errorf("write keyed capture: %w", publishErr)
+		}
+		if !result.Created {
+			return fmt.Sprintf("(idempotent) Captured to inbox: `%s`", result.Path), nil
+		}
+		outPath = filepath.Join(s.vaultPath, filepath.FromSlash(result.Path))
+	} else {
+		id, outPath, err = publishUniqueCapture(folder, safeTitle,
+			func() string { return templates.GenerateID("capture") }, render)
+		if err != nil {
+			return "", fmt.Errorf("write capture: %w", err)
+		}
 	}
 
 	// Log the agent write
@@ -506,7 +499,7 @@ func (s *Server) handleCapture(args map[string]interface{}) (string, error) {
 		_, _ = s.indexer.Index(indexer.IndexOptions{Path: relPath})
 	}()
 
-	return fmt.Sprintf("Captured to inbox: `%s`\n- **ID:** %s\n- **Path:** %s", relPath, id, relPath), nil
+	return fmt.Sprintf("Captured to inbox: `%s`\n- **ID:** %s\n- **Path:** %s", filepath.ToSlash(relPath), id, filepath.ToSlash(relPath)), nil
 }
 
 // --- Tool: agentvault.summarize ---
@@ -691,7 +684,6 @@ func (s *Server) registerGitStatus() {
 	}
 }
 
-
 // --- Tool: agentvault.open_daily ---
 
 func (s *Server) registerOpenDaily() {
@@ -746,7 +738,7 @@ func (s *Server) handleOpenDaily(args map[string]interface{}) (string, error) {
 			return "", fmt.Errorf("failed to create directory: %w", err)
 		}
 
-		if err := os.WriteFile(fullPath, []byte(rendered), 0644); err != nil {
+		if err := atomicfile.WriteFile(fullPath, []byte(rendered), 0644); err != nil {
 			return "", fmt.Errorf("failed to write daily note: %w", err)
 		}
 
@@ -1146,7 +1138,9 @@ func (s *Server) annotateNote(args map[string]interface{}) string {
 
 	yamlBytes, _ := yaml.Marshal(fmMap)
 	newContent := "---\n" + string(yamlBytes) + "---\n\n" + doc.Body
-	os.WriteFile(fullPath, []byte(newContent), 0644)
+	if err := atomicfile.WriteFile(fullPath, []byte(newContent), 0644); err != nil {
+		return fmt.Sprintf("Error: failed to write annotation: %v", err)
+	}
 
 	go func() { _, _ = s.indexer.Index(indexer.IndexOptions{Path: result.Path}) }()
 
@@ -1235,7 +1229,9 @@ func (s *Server) handleTogglePinTool(args map[string]interface{}) (string, error
 		fmMap[k] = v
 	}
 	yamlBytes, _ := yaml.Marshal(fmMap)
-	os.WriteFile(fullPath, []byte("---\n"+string(yamlBytes)+"---\n\n"+doc.Body), 0644)
+	if err := atomicfile.WriteFile(fullPath, []byte("---\n"+string(yamlBytes)+"---\n\n"+doc.Body), 0644); err != nil {
+		return "", fmt.Errorf("failed to write pinned note: %w", err)
+	}
 
 	go func() { _, _ = s.indexer.Index(indexer.IndexOptions{Path: result.Path}) }()
 

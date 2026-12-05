@@ -3,6 +3,7 @@ package api
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,16 +13,19 @@ import (
 	"strings"
 	"time"
 
+	"github.com/agentvault/core/internal/atomicfile"
+	"github.com/agentvault/core/internal/capturelock"
 	"github.com/agentvault/core/internal/contract"
 	"github.com/agentvault/core/internal/git"
+	"github.com/agentvault/core/internal/graph"
 	"github.com/agentvault/core/internal/indexer"
 	"github.com/agentvault/core/internal/markdown"
+	"github.com/agentvault/core/internal/notepublish"
 	"github.com/agentvault/core/internal/rag"
 	"github.com/agentvault/core/internal/search"
-	"github.com/agentvault/core/internal/graph"
+	"github.com/agentvault/core/internal/templates"
 	"github.com/agentvault/core/internal/vault"
 	"gopkg.in/yaml.v3"
-	"github.com/agentvault/core/internal/templates"
 )
 
 // ── Health ──────────────────────────────────────────────────────────
@@ -294,49 +298,43 @@ func (s *Server) handleCreateNote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Generate ID and render template
-	id := templates.GenerateID(req.Type)
-	now := time.Now().UTC().Format(time.RFC3339)
-
-	data := templates.TemplateData{
-		ID:      id,
-		Title:   req.Title,
-		Project: req.Project,
-		Tags:    req.Tags,
-		Created: now,
+	// Each candidate is fully rendered before exclusive publication.
+	// A generated ID collision must not overwrite an existing user note.
+	folder := templates.FolderRelForType(req.Type, req.Project)
+	fullFolder := filepath.Join(s.vaultPath, folder)
+	if err := os.MkdirAll(fullFolder, 0755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
+			"error": "failed to create directory", "detail": err.Error(),
+		})
+		return
 	}
-
-	rendered, err := templates.Render(req.Type, data)
+	now := time.Now().UTC().Format(time.RFC3339)
+	id, fullPath, err := notepublish.Create(
+		fullFolder,
+		func() string { return templates.GenerateID(req.Type) },
+		func(id string) string { return id + ".md" },
+		func(id string) ([]byte, error) {
+			rendered, err := templates.Render(req.Type, templates.TemplateData{
+				ID: id, Title: req.Title, Project: req.Project,
+				Tags: req.Tags, Created: now,
+			})
+			return []byte(rendered), err
+		},
+	)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, notepublish.ErrExhausted) {
+			status = http.StatusConflict
+		}
+		writeJSON(w, status, map[string]interface{}{
+			"error": "failed to publish new note", "detail": err.Error(),
+		})
+		return
+	}
+	relPath, err := filepath.Rel(s.vaultPath, fullPath)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
-			"error":  "template render failed",
-			"detail": err.Error(),
-		})
-		return
-	}
-
-	// Determine folder (vault-relative) and filename. Folder resolution is
-	// shared with the CLI and MCP server via templates.FolderRelForType so
-	// every write surface files notes in the same place.
-	folder := templates.FolderRelForType(req.Type, req.Project)
-	filename := fmt.Sprintf("%s.md", id)
-	relPath := filepath.Join(folder, filename)
-	fullPath := filepath.Join(s.vaultPath, relPath)
-
-	// Ensure directory exists
-	if err := os.MkdirAll(filepath.Dir(fullPath), 0755); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
-			"error":  "failed to create directory",
-			"detail": err.Error(),
-		})
-		return
-	}
-
-	// Write file
-	if err := os.WriteFile(fullPath, []byte(rendered), 0644); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
-			"error":  "failed to write file",
-			"detail": err.Error(),
+			"error": "failed to resolve note path", "detail": err.Error(),
 		})
 		return
 	}
@@ -347,7 +345,7 @@ func (s *Server) handleCreateNote(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"path": relPath,
+		"path": filepath.ToSlash(relPath),
 		"id":   id,
 	})
 }
@@ -476,7 +474,7 @@ func (s *Server) handleUpdateNote(w http.ResponseWriter, r *http.Request) {
 
 	newContent := "---\n" + string(yamlBytes) + "---\n\n" + body
 
-	if err := os.WriteFile(clean, []byte(newContent), 0644); err != nil {
+	if err := atomicfile.WriteFile(clean, []byte(newContent), 0644); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
 			"error":  "failed to write file",
 			"detail": err.Error(),
@@ -589,7 +587,7 @@ func (s *Server) handleDeleteNote(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Write archived copy
-	if err := os.WriteFile(archiveFullPath, []byte(newContent), 0644); err != nil {
+	if err := atomicfile.WriteFile(archiveFullPath, []byte(newContent), 0644); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
 			"error":  "failed to write archive file",
 			"detail": err.Error(),
@@ -642,36 +640,19 @@ func (s *Server) handleCapture(w http.ResponseWriter, r *http.Request) {
 		req.Title = "Untitled Capture"
 	}
 
-	// Idempotency: if an external_id is provided, check for an existing
-	// capture with the same external_id to avoid duplicates on retry.
+	// Keep the process-local optimization for same-process callers. Cross-
+	// process correctness comes from capturekey's shared filesystem path.
 	if req.ExternalID != "" {
-		inboxPath := filepath.Join(s.vaultPath, "00-inbox")
-		entries, err := os.ReadDir(inboxPath)
-		if err == nil {
-			for _, entry := range entries {
-				if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
-					continue
-				}
-				fullPath := filepath.Join(inboxPath, entry.Name())
-				doc, parseErr := markdown.ParseFile(fullPath)
-				if parseErr != nil {
-					continue
-				}
-				if extID, ok := doc.Frontmatter.Extra["external_id"]; ok {
-					if extStr, isStr := extID.(string); isStr && extStr == req.ExternalID {
-						relPath := filepath.Join("00-inbox", entry.Name())
-						writeJSON(w, http.StatusOK, map[string]interface{}{
-							"path":       relPath,
-							"idempotent": true,
-						})
-						return
-					}
-				}
-			}
+		unlock := capturelock.Lock(s.vaultPath, req.ExternalID)
+		defer unlock()
+		if s.beforeCapturePublish != nil {
+			s.beforeCapturePublish()
 		}
+		s.handleKeyedCapture(w, req.Title, req.URL, req.Text, req.Project, req.Tags, req.ExternalID)
+		return
 	}
 
-	// Find next available number using atomic file creation
+	// Prepare the inbox for exclusive capture publication
 	inboxPath := filepath.Join(s.vaultPath, "00-inbox")
 	if err := os.MkdirAll(inboxPath, 0755); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
@@ -683,82 +664,88 @@ func (s *Server) handleCapture(w http.ResponseWriter, r *http.Request) {
 
 	now := time.Now()
 	dateStr := now.Format("2006-01-02")
-	num := 1
 
-	var filename, relPath, fullPath string
-	for {
-		filename = fmt.Sprintf("%s_capture_%03d.md", dateStr, num)
-		relPath = filepath.Join("00-inbox", filename)
-		fullPath = filepath.Join(s.vaultPath, relPath)
-		f, err := os.OpenFile(fullPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
-		if err == nil {
-			f.Close()
-			break
-		}
-		if !os.IsExist(err) {
+	if s.beforeCapturePublish != nil {
+		s.beforeCapturePublish()
+	}
+
+	// Publish fully staged captures with an exclusive hard link. Competing
+	// writers cannot overwrite each other's files or expose empty placeholders.
+	for num := 1; num <= 999; num++ {
+		filename := fmt.Sprintf("%s_capture_%03d.md", dateStr, num)
+		relPath := filepath.Join("00-inbox", filename)
+		fullPath := filepath.Join(s.vaultPath, relPath)
+
+		// Skip occupied slots cheaply. The hard-link install remains the
+		// authority if another writer races us after this check.
+		if _, err := os.Lstat(fullPath); err == nil {
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
 			writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
-				"error":  "failed to create capture file",
+				"error":  "failed to check capture path",
 				"detail": err.Error(),
 			})
 			return
 		}
-		num++
-		if num > 999 {
-			writeJSON(w, http.StatusConflict, map[string]interface{}{
-				"error": "too many captures for today",
+
+		// Build capture content
+		var sb strings.Builder
+		sb.WriteString("---\n")
+		sb.WriteString(fmt.Sprintf("id: capture_%s_%03d\n", strings.ReplaceAll(dateStr, "-", "_"), num))
+		sb.WriteString("type: capture\n")
+		sb.WriteString(fmt.Sprintf("title: %q\n", req.Title))
+		if req.URL != "" {
+			sb.WriteString(fmt.Sprintf("source_url: %q\n", req.URL))
+		}
+		if req.Project != "" {
+			sb.WriteString(fmt.Sprintf("project: %q\n", req.Project))
+		}
+		if len(req.Tags) > 0 {
+			quotedTags := make([]string, len(req.Tags))
+			for i, t := range req.Tags {
+				quotedTags[i] = fmt.Sprintf("%q", t)
+			}
+			sb.WriteString(fmt.Sprintf("tags: [%s]\n", strings.Join(quotedTags, ", ")))
+		}
+		sb.WriteString(fmt.Sprintf("created: %s\n", now.UTC().Format(time.RFC3339)))
+		if req.ExternalID != "" {
+			sb.WriteString(fmt.Sprintf("external_id: %q\n", req.ExternalID))
+		}
+		sb.WriteString("---\n\n")
+
+		if req.Text != "" {
+			sb.WriteString(req.Text)
+			sb.WriteString("\n")
+		}
+		if req.URL != "" {
+			sb.WriteString(fmt.Sprintf("\n*Captured from: <%s>*\n", req.URL))
+		}
+
+		err := atomicfile.WriteNewFile(fullPath, []byte(sb.String()), 0644)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
+				"error":  "failed to write capture",
+				"detail": err.Error(),
 			})
 			return
 		}
-	}
 
-	// Build capture content
-	var sb strings.Builder
-	sb.WriteString("---\n")
-	sb.WriteString(fmt.Sprintf("id: capture_%s_%03d\n", strings.ReplaceAll(dateStr, "-", "_"), num))
-	sb.WriteString("type: capture\n")
-	sb.WriteString(fmt.Sprintf("title: %q\n", req.Title))
-	if req.URL != "" {
-		sb.WriteString(fmt.Sprintf("source_url: %q\n", req.URL))
-	}
-	if req.Project != "" {
-		sb.WriteString(fmt.Sprintf("project: %q\n", req.Project))
-	}
-	if len(req.Tags) > 0 {
-		quotedTags := make([]string, len(req.Tags))
-		for i, t := range req.Tags {
-			quotedTags[i] = fmt.Sprintf("%q", t)
-		}
-		sb.WriteString(fmt.Sprintf("tags: [%s]\n", strings.Join(quotedTags, ", ")))
-	}
-	sb.WriteString(fmt.Sprintf("created: %s\n", now.UTC().Format(time.RFC3339)))
-	if req.ExternalID != "" {
-		sb.WriteString(fmt.Sprintf("external_id: %q\n", req.ExternalID))
-	}
-	sb.WriteString("---\n\n")
+		// Index only after the completed file becomes visible.
+		go func() {
+			_, _ = s.indexer.Index(indexer.IndexOptions{Path: relPath})
+		}()
 
-	if req.Text != "" {
-		sb.WriteString(req.Text)
-		sb.WriteString("\n")
-	}
-	if req.URL != "" {
-		sb.WriteString(fmt.Sprintf("\n*Captured from: <%s>*\n", req.URL))
-	}
-
-	if err := os.WriteFile(fullPath, []byte(sb.String()), 0644); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
-			"error":  "failed to write capture",
-			"detail": err.Error(),
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"path": filepath.ToSlash(relPath),
 		})
 		return
 	}
 
-	// Auto-index the newly created capture (non-blocking)
-	go func() {
-		_, _ = s.indexer.Index(indexer.IndexOptions{Path: relPath})
-	}()
-
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"path": relPath,
+	writeJSON(w, http.StatusConflict, map[string]interface{}{
+		"error": "too many captures for today",
 	})
 }
 
@@ -766,11 +753,11 @@ func (s *Server) handleCapture(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Question     string  `json:"question"`
-		UseVector    *bool   `json:"useVector,omitempty"`
+		Question     string   `json:"question"`
+		UseVector    *bool    `json:"useVector,omitempty"`
 		HybridWeight *float64 `json:"hybridWeight,omitempty"`
-		TopK         *int    `json:"topK,omitempty"`
-		MaxSources   *int    `json:"maxSources,omitempty"`
+		TopK         *int     `json:"topK,omitempty"`
+		MaxSources   *int     `json:"maxSources,omitempty"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
@@ -805,25 +792,25 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.HybridWeight != nil {
 			opts.HybridWeight = *req.HybridWeight
+		}
+		if req.TopK != nil {
+			opts.TopK = *req.TopK
+		}
+		if req.MaxSources != nil {
+			opts.MaxSources = *req.MaxSources
+		}
 	}
-	if req.TopK != nil {
-		opts.TopK = *req.TopK
-	}
-	if req.MaxSources != nil {
-		opts.MaxSources = *req.MaxSources
-	}
-}
 
-answer, err := rag.New(s.searcher, provider).AskWithOptions(r.Context(), req.Question, opts)
-if err != nil {
-	writeJSON(w, http.StatusBadGateway, map[string]interface{}{
-		"error":  "AI provider failed",
-		"detail": err.Error(),
-	})
-	return
-}
+	answer, err := rag.New(s.searcher, provider).AskWithOptions(r.Context(), req.Question, opts)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]interface{}{
+			"error":  "AI provider failed",
+			"detail": err.Error(),
+		})
+		return
+	}
 
-writeJSON(w, http.StatusOK, answer)
+	writeJSON(w, http.StatusOK, answer)
 }
 
 // ── Daily Note ───────────────────────────────────────────────────────
@@ -865,8 +852,14 @@ func (s *Server) handleDaily(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		os.MkdirAll(filepath.Dir(fullPath), 0755)
-		os.WriteFile(fullPath, []byte(rendered), 0644)
+		if err := os.MkdirAll(filepath.Dir(fullPath), 0755); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": "failed to create daily directory", "detail": err.Error()})
+			return
+		}
+		if err := atomicfile.WriteFile(fullPath, []byte(rendered), 0644); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": "failed to write daily note", "detail": err.Error()})
+			return
+		}
 		go func() { _, _ = s.indexer.Index(indexer.IndexOptions{Path: relPath}) }()
 	}
 
@@ -1154,7 +1147,7 @@ func (s *Server) handleAnnotate(w http.ResponseWriter, r *http.Request) {
 	yamlBytes, _ := yaml.Marshal(fmMap)
 	newContent := "---\n" + string(yamlBytes) + "---\n\n" + doc.Body
 
-	if err := os.WriteFile(clean, []byte(newContent), 0644); err != nil {
+	if err := atomicfile.WriteFile(clean, []byte(newContent), 0644); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
 			"error": "failed to write file", "detail": err.Error(),
 		})
@@ -1225,7 +1218,10 @@ func (s *Server) handleTogglePin(w http.ResponseWriter, r *http.Request) {
 		fmMap[k] = v
 	}
 	yamlBytes, _ := yaml.Marshal(fmMap)
-	os.WriteFile(clean, []byte("---\n"+string(yamlBytes)+"---\n\n"+doc.Body), 0644)
+	if err := atomicfile.WriteFile(clean, []byte("---\n"+string(yamlBytes)+"---\n\n"+doc.Body), 0644); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": "failed to write pinned note", "detail": err.Error()})
+		return
+	}
 	go func() { _, _ = s.indexer.Index(indexer.IndexOptions{Path: result.Path}) }()
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -1397,7 +1393,6 @@ func (s *Server) handleAuthVerify(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-
 // ── Graph ────────────────────────────────────────────────────────────
 
 func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
@@ -1452,6 +1447,7 @@ func (s *Server) handleGraphNeighbors(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, g)
 }
+
 // safeCloseBody is a helper to safely close request bodies.
 func safeCloseBody(r *http.Request) {
 	if r != nil && r.Body != nil {
