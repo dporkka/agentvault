@@ -18,6 +18,10 @@ AgentVault keeps your knowledge in plain Markdown with YAML frontmatter. The sam
 - **Agent-ready.** Source-grounded answers, MCP tools, and structured note types make the vault usable by AI assistants.
 - **One shared contract.** Go and TypeScript clients share a single API contract so server and clients stay in sync. See [`packages/contract/`](packages/contract/) and [`core/internal/contract/`](core/internal/contract/).
 
+## Related projects
+
+[Dev Plane](https://github.com/dporkka/dev-plane) documents an optional integration that captures task creation events in an AgentVault inbox. AgentVault can also be used independently.
+
 ## Table of Contents
 
 - [Features](#features)
