@@ -59,7 +59,7 @@ A missing or incorrect token on a write endpoint returns `401` with
   loopback only).
 - **Content type:** all responses are `application/json`. Request bodies for
   `POST` endpoints must be JSON.
-- **Auth:** `GET` endpoints are open. Every non-`GET` (write) endpoint requires
+- **Auth (default local mode):** `GET` endpoints are open. Every non-`GET` (write) endpoint requires
   the auth token, sent as either:
   - `X-AgentVault-Token: <token>`, or
   - `Authorization: Bearer <token>`.
@@ -67,6 +67,12 @@ A missing or incorrect token on a write endpoint returns `401` with
   The token is generated per server start and printed at startup; clients store
   it locally. A missing/incorrect token on a write endpoint returns `401` with
   `{"error":"unauthorized","detail":"Valid X-AgentVault-Token header required"}`.
+- **Private machine mode:** With `agentvault serve --private`, every
+  application endpoint requires the injected `AGENTVAULT_SERVER_TOKEN`.
+  This includes all GET and HEAD requests, even health and auth verification.
+  The endpoint table below describes the default local mode. Private mode
+  accepts only literal loopback listeners and does not support browser
+  onboarding. See [SECURITY.md](SECURITY.md) for limitations.
 - **CORS:** the server reflects the request `Origin` when it is `file://`,
   `chrome-extension://`, `moz-extension://`, or an `http(s)` origin whose host is
   exactly `localhost`, `127.0.0.1`, or `::1` (any port). Spoofed hosts such as
@@ -379,3 +385,20 @@ every client and the server now produce.
 All endpoints are now aligned across server, tests, and clients:
 `/health`, `/vault/status`, `/vault/index`, `/search`, `/notes/{id}`, `/notes`
 (POST), `/capture`, `/ask`, `/projects`, `/recent`, `/stale`, and `/git/status`.
+
+### Opt-in keyed capture payload receipts (sha256-v1)
+
+A private-mode machine client can send `X-AgentVault-Receipt: sha256-v1`
+with a typed `dev-plane.task.created` keyed capture. The request is bounded
+to 64 KiB; duplicate, unknown, null or trailing JSON fields are rejected.
+The successful response contains the canonical path and
+`payload_sha256` (lowercase hex SHA-256 of the exact request JSON bytes),
+plus `idempotent: true` on replay. The receiver rereads the canonical
+winning Markdown file and compares its bytes to the expected rendering,
+excluding only the server-generated creation timestamp. Changed payloads,
+edited captures and legacy noncanonical paths return 409 without replacing
+the note. The existing legacy protocol is unchanged. The mode requires a
+private authenticated server; it is not a proof against a malicious server,
+a malicious local filesystem actor, or edits made after acknowledgement.
+The receipt attests the accepted request at verification time, not durable
+index visibility or permanent retention.

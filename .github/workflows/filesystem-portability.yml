@@ -1,0 +1,66 @@
+name: Filesystem portability (Go)
+
+on:
+  pull_request:
+    paths:
+      - 'core/internal/atomicfile/**'
+      - 'core/internal/notepublish/**'
+      - 'core/cmd/agentvault/new*.go'
+      - 'core/internal/capturekey/**'
+      - 'docs/CAPTURE_IDEMPOTENCY_CONTRACT.md'
+      - 'core/internal/capturelock/**'
+      - 'core/internal/api/**'
+      - 'core/internal/mcp/**'
+      - '.github/workflows/filesystem-portability.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: filesystem-portability-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  filesystem:
+    name: Filesystem primitives (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - macos-latest
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+      - name: Test same-directory staging, exclusive publication, and locks
+        run: go test -count=1 -v ./internal/atomicfile ./internal/capturelock
+      - name: Test HTTP capture contract
+        run: go test -count=1 -run ^TestCaptureEndpoint ./internal/api
+      - name: Test note creation portable path
+        run: go test -count=1 -run ^TestCreateNoteEndpoint_DefaultType$ ./internal/api
+      - name: Test exclusive HTTP note creation under exhausted IDs
+        run: go test -count=1 -run ^TestCreateNoteEndpointRefusesOccupiedGeneratedIDs$ ./internal/api
+      - name: Test exclusive CLI note creation under exhausted IDs
+        run: go test -count=1 -run ^TestRunNewRefusesOccupiedGeneratedIDs$ ./cmd/agentvault
+      - name: Test exclusive MCP note creation under exhausted IDs
+        run: go test -count=1 -run ^TestMCPCreateNoteRefusesOccupiedGeneratedIDs$ ./internal/mcp
+      - name: Test note collision helper
+        run: go test -count=1 ./internal/notepublish
+      - name: Test MCP capture contract
+        run: go test -count=1 -run ^TestMCPCapture ./internal/mcp
+      - name: Test legacy MCP capture behavior
+        run: go test -count=1 -run ^TestHandleCapture ./internal/mcp
+      - name: Test MCP filename collision protection
+        run: go test -count=1 -run ^TestPublishUniqueCapture ./internal/mcp
+      - name: Test shared-process MCP idempotency
+        run: go test -count=1 -run ^TestCaptureConcurrentExternalIDAcrossMCPServers ./internal/mcp
+      - name: Test multi-process deterministic capture publication
+        run: go test -count=1 -v ./internal/capturekey

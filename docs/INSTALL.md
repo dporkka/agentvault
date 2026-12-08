@@ -141,7 +141,7 @@ See the [Expo documentation](https://docs.expo.dev/build/setup/) for credential 
 ### Prerequisites
 
 - Go 1.23+ for the core CLI (`core/`)
-- Go 1.25+ for the desktop app (`apps/desktop-wails/`)
+- Go 1.26+ for the desktop app (`apps/desktop-wails/`)
 - Node.js 20+ and npm
 - Linux desktop builds: `libgtk-3-dev` and `libwebkit2gtk-4.1-dev`
 - Wails CLI for desktop builds: `go install github.com/wailsapp/wails/v2/cmd/wails@latest`

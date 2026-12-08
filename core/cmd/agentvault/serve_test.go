@@ -62,3 +62,22 @@ func TestRunServeStartsAndStops(t *testing.T) {
 		t.Fatal("runServe did not stop after signal")
 	}
 }
+
+func TestPrivateServeAdmission(t *testing.T) {
+	if serveCmd.Flags().Lookup("private") == nil {
+		t.Fatal("missing private serve flag")
+	}
+	for _, tc := range []struct {
+		host    string
+		open    bool
+		allowed bool
+	}{
+		{"127.0.0.1", false, true}, {"::1", false, true},
+		{"0.0.0.0", false, false}, {"::", false, false},
+		{"localhost", false, false}, {"127.0.0.1", true, false},
+	} {
+		if got := validatePrivateServe(tc.host, tc.open) == nil; got != tc.allowed {
+			t.Errorf("host=%q open=%v allowed=%v want %v", tc.host, tc.open, got, tc.allowed)
+		}
+	}
+}
