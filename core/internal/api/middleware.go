@@ -3,6 +3,7 @@ package api
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -65,11 +66,11 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// authMiddleware checks the X-AgentVault-Token header for write endpoints.
+// authMiddleware checks the token for writes and, in private mode, reads.
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Read endpoints are open (GET)
-		if r.Method == http.MethodGet {
+		// Preserve legacy local reads only outside private mode.
+		if r.Method == http.MethodGet && !s.requireReadAuth {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -84,7 +85,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
-		if token != s.authToken {
+		if subtle.ConstantTimeCompare([]byte(token), []byte(s.authToken)) != 1 {
 			writeJSON(w, http.StatusUnauthorized, map[string]interface{}{
 				"error":  "unauthorized",
 				"detail": "Valid X-AgentVault-Token header required",

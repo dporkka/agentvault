@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -58,18 +59,23 @@ const Version = "0.1.0"
 
 // Server is the HTTP API server for AgentVault.
 type Server struct {
-	vaultPath    string
-	db           *db.DB
-	searcher     *search.Searcher
-	indexer      *indexer.Indexer
-	mux          *http.ServeMux
-	server       *http.Server
-	addr         string
-	authToken    string
-	aiProvider   ai.AIProvider
-	aiProviderMu sync.Mutex
-	rateLimiter  *simpleRateLimiter
-	watcher      *watcher.Watcher
+	vaultPath       string
+	db              *db.DB
+	searcher        *search.Searcher
+	indexer         *indexer.Indexer
+	mux             *http.ServeMux
+	server          *http.Server
+	addr            string
+	authToken       string
+	requireReadAuth bool
+	aiProvider      ai.AIProvider
+	aiProviderMu    sync.Mutex
+	rateLimiter     *simpleRateLimiter
+	watcher         *watcher.Watcher
+
+	// Optional test seam for forcing the scan/publish race in capture tests.
+	// This hook is never configured in production.
+	beforeCapturePublish func()
 }
 
 // NewServer creates a new API server.
@@ -86,6 +92,19 @@ func NewServer(vaultPath string, database *db.DB) *Server {
 		authToken:   generateAuthToken(),
 		rateLimiter: newRateLimiter(30, time.Second),
 	}
+}
+
+// NewPrivateServer authenticates every application request for a single vault.
+// The caller must isolate the vault directory and inject a unique high-entropy token.
+// It does not implement authorization between projects within the vault.
+func NewPrivateServer(vaultPath string, database *db.DB, token string) (*Server, error) {
+	if len(token) < 32 || strings.TrimSpace(token) != token {
+		return nil, fmt.Errorf("private server requires an injected token of at least 32 characters without surrounding whitespace")
+	}
+	s := NewServer(vaultPath, database)
+	s.authToken = token
+	s.requireReadAuth = true
+	return s, nil
 }
 
 // AuthToken returns the server's auth token (for clients to use).
@@ -190,8 +209,23 @@ func (s *Server) RegisterRoutes() {
 	s.mux.HandleFunc("GET /git/status", s.handleGitStatus)
 }
 
+// validateListenAddress limits private-mode servers to a literal loopback IP.
+func (s *Server) validateListenAddress(addr string) error {
+	if !s.requireReadAuth {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || !net.ParseIP(host).IsLoopback() {
+		return fmt.Errorf("private server requires a literal loopback listener")
+	}
+	return nil
+}
+
 // Start begins listening on the configured address.
 func (s *Server) Start(addr string) error {
+	if err := s.validateListenAddress(addr); err != nil {
+		return err
+	}
 	s.addr = addr
 
 	// Apply middleware chain: rate limit → logging → cors → auth → routes.
